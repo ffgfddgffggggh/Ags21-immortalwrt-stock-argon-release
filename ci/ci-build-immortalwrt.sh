@@ -123,12 +123,19 @@ fi
 # ---------------------------------------------------------------- ④ 编译
 step "④ 编译（stage=$STAGE）"
 # 滤掉 build-ags21-immortalwrt.sh 的 ANSI 色码，CI 日志才干净（本地看还是彩色的）
+# 注意：光 set +e 不够 —— set -E 让 ERR trap 在 errexit 关掉时照样触发，
+# pipefail 下管道一失败，on_err 就会在 tee 这一行直接 exit，
+# RC 赋值和下面的重跑逻辑永远跑不到（run #1 的 liblzo 就是这么丢了线索：
+# 日志只有 "ERROR: tools/liblzo failed to build."，重跑一行都没出现）。
+# 所以先把 trap 摘掉，取到 RC 之后再挂回来。
+trap - ERR
 set +e
 bash "$BUILDER" --stage="$STAGE" --workdir="$OWRT" 2>&1 \
 	| sed -u 's/\x1b\[[0-9;]*m//g' \
 	| tee "$LOG"
 RC=${PIPESTATUS[0]}
 set -e
+trap on_err ERR
 if [ "$RC" -ne 0 ]; then
 	# 把真正的报错翻出来：并行 world 构建失败时只打印一句
 	# "ERROR: <dir> failed to build."，每个包的详细输出写在
