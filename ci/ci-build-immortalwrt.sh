@@ -128,15 +128,25 @@ step "④ 编译（stage=$STAGE）"
 # RC 赋值和下面的重跑逻辑永远跑不到（run #1 的 liblzo 就是这么丢了线索：
 # 日志只有 "ERROR: tools/liblzo failed to build."，重跑一行都没出现）。
 # 所以先把 trap 摘掉，取到 RC 之后再挂回来。
+# 失败处理（两档，最多完整构建 2 次）：
+#   ① 失败的包单独用 -j1 V=s 重编一次，把真正的报错打进日志；
+#   ② 如果单独重编成功了，原始失败就不是代码问题——run #3 就是这样：
+#      并行 world 里 tools/liblzo 莫名失败，日志里没有任何编译器报错，
+#      -j1 重编 68/68 一次通过。典型并行竞态，继续完整构建即可
+#      （make world 是可恢复的，已编好的包有 .built 戳，不会重编）。
+#      续跑也失败的话不再续跑，直接按失败退出，日志里已有两次的真实报错。
+#   ③ 单独重编也失败，说明是真编译错误，直接退出，不续跑。
 trap - ERR
 set +e
-bash "$BUILDER" --stage="$STAGE" --workdir="$OWRT" 2>&1 \
-	| sed -u 's/\x1b\[[0-9;]*m//g' \
-	| tee "$LOG"
-RC=${PIPESTATUS[0]}
-set -e
-trap on_err ERR
-if [ "$RC" -ne 0 ]; then
+: >"$LOG"
+RC=0
+for ATTEMPT in 1 2; do
+	[ "$ATTEMPT" -gt 1 ] && printf '\n### 第 %s 次尝试：继续完整构建\n' "$ATTEMPT"
+	bash "$BUILDER" --stage="$STAGE" --workdir="$OWRT" 2>&1 \
+		| sed -u 's/\x1b\[[0-9;]*m//g' \
+		| tee -a "$LOG"
+	RC=${PIPESTATUS[0]}
+	[ "$RC" -eq 0 ] && break
 	# 把真正的报错翻出来：并行 world 构建失败时只打印一句
 	# "ERROR: <dir> failed to build."，每个包的详细输出写在
 	# 源码树 logs/<dir>/compile.txt 里，job 日志上看不到——
@@ -146,12 +156,26 @@ if [ "$RC" -ne 0 ]; then
 	# job 日志和 ags21-build.log 里，下次再失败就能直接定位。
 	# 只重编那一个包（依赖都已编好），几分钟，不会重编整个 world。
 	FAILED_DIR="$(grep -oE 'ERROR: [^ ]+ failed to build' "$LOG" | tail -1 | awk '{print $2}')"
-	if [ -n "$FAILED_DIR" ]; then
-		printf '::error::%s 编译失败，单独用 -j1 V=s 重编一次以显示真正报错：\n' "$FAILED_DIR"
-		(cd "$OWRT" && make -j1 V=s "$FAILED_DIR/compile" 2>&1 | tee -a "$LOG") || true
-	else
+	if [ -z "$FAILED_DIR" ]; then
 		printf '::warning::没能在日志里找到 "ERROR: <dir> failed to build"，无法定位失败的包。\n'
+		break
 	fi
+	printf '::error::%s 编译失败，单独用 -j1 V=s 重编一次以显示真正报错：\n' "$FAILED_DIR"
+	# pipefail 一直开着（上面只关了 -e 和 trap）：子 shell 里管道的
+	# 退出码就是 make 的退出码（tee 成功不会把它盖掉），所以这里
+	# 直接取 $? 就能知道单独重编到底成没成——以前的 `|| true`
+	# 把这个信息丢掉了，重编成功也照样 exit 2，run #3 就是这么死的。
+	(cd "$OWRT" && make -j1 V=s "$FAILED_DIR/compile" 2>&1 | tee -a "$LOG")
+	RE_RC=$?
+	if [ "$RE_RC" -eq 0 ] && [ "$ATTEMPT" -lt 2 ]; then
+		printf '::warning::%s 单独重编成功，原始失败疑似并行竞态；继续完整构建。\n' "$FAILED_DIR"
+		continue
+	fi
+	break
+done
+set -e
+trap on_err ERR
+if [ "$RC" -ne 0 ]; then
 	printf '::error::构建失败（exit %s）。完整日志见 artifact「ags21-build.log」，或看上方 # 分组里最后出错的那一段。\n' "$RC"
 	exit "$RC"
 fi
